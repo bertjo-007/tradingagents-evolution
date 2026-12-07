@@ -361,6 +361,32 @@ CREATE TABLE agent_reports (
 ) WITHOUT ROWID;
 """ + _append_only("agent_reports")
 
+_V7_RESEARCH = """
+-- One pass of the research loop: what it screened, which paper accounts it
+-- advanced, which agent analyses it paid for, and how it ended. Written once,
+-- when the pass is over.
+CREATE TABLE research_runs (
+    run_id             TEXT PRIMARY KEY,
+    started_at         TEXT NOT NULL,
+    finished_at        TEXT NOT NULL,
+    status             TEXT NOT NULL CHECK (status IN ('complete', 'stopped', 'failed')),
+    snapshot_id        TEXT,
+    config_fingerprint TEXT,
+    code_version       TEXT NOT NULL,
+    summary_json       TEXT NOT NULL
+) WITHOUT ROWID;
+
+-- What a person decided about a strategy version, with the reason. The
+-- lifecycle stage itself is never stored: it is derived from the evidence.
+CREATE TABLE strategy_reviews (
+    seq               INTEGER PRIMARY KEY,
+    strategy_version  TEXT NOT NULL REFERENCES strategy_versions(version_hash),
+    created_at        TEXT NOT NULL,
+    action            TEXT NOT NULL CHECK (action IN ('suspend', 'reinstate')),
+    reason            TEXT NOT NULL
+);
+""" + _append_only("research_runs") + _append_only("strategy_reviews")
+
 MIGRATIONS: tuple[str, ...] = (
     _V1_SNAPSHOTS + _V1_TRIGGERS,
     _V2_BACKTESTS + _V2_TRIGGERS,
@@ -368,6 +394,7 @@ MIGRATIONS: tuple[str, ...] = (
     _V4_PAPER + _V4_TRIGGERS,
     _V5_AGENTS + _V5_TRIGGERS,
     _V6_AGENT_REPORTS,
+    _V7_RESEARCH,
 )
 
 SCHEMA_VERSION = len(MIGRATIONS)

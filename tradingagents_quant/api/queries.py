@@ -69,8 +69,7 @@ def status(db: Database | None, cfg: QuantConfig, home: Path) -> dict[str, Any]:
         "label": PAPER_LABEL, "version": __version__, "code_version": code_version(),
         "config_fingerprint": cfg.fingerprint(), "modes": cfg.modes.model_dump(),
         "data_dir": str(home), "database": db is not None, "snapshot": None,
-        "counts": {}, "market": None, "paper": [],
-        "research_tasks": [], "research_tasks_note": "no scheduled research loop runs yet",
+        "counts": {}, "market": None, "paper": [], "research_runs": [],
     }
     if db is None:
         return out
@@ -88,6 +87,7 @@ def status(db: Database | None, cfg: QuantConfig, home: Path) -> dict[str, Any]:
         ("validated", "SELECT COUNT(*) FROM experiments WHERE verdict = 'validated'"),
         ("paper_accounts", "SELECT COUNT(*) FROM paper_accounts"),
         ("agent_decisions", "SELECT COUNT(*) FROM agent_decisions"),
+        ("research_runs", "SELECT COUNT(*) FROM research_runs"),
     ):
         try:
             counts[name] = db.query_one(sql)[0]
@@ -96,6 +96,7 @@ def status(db: Database | None, cfg: QuantConfig, home: Path) -> dict[str, Any]:
     out["counts"] = counts
     out["paper"] = [{k: a[k] for k in ("name", "status", "equity", "initial_cash", "drawdown",
                                         "as_of")} for a in paper_accounts(db, store)]
+    out["research_runs"] = research_runs(db, limit=5) if _has(db, "research_runs") else []
     return _finite(out)
 
 
@@ -351,6 +352,38 @@ def risk(db: Database | None, cfg: QuantConfig) -> dict[str, Any]:
     return _finite(out)
 
 
+# -- research loop, lifecycle, evaluation ------------------------------------------------
+
+
+def research_runs(db: Database, limit: int = 50) -> list[dict[str, Any]]:
+    from tradingagents_quant.loop import runs
+
+    out = []
+    for r in runs(db, limit):
+        s = r.pop("summary")
+        out.append({**r, "candidates": s.get("candidates", []), "screen": s.get("screen", []),
+                    "paper": s.get("paper", []), "agents": s.get("agents", []),
+                    "lifecycle": s.get("lifecycle", []), "notes": s.get("notes", []),
+                    "errors": s.get("errors", []), "data_age_days": s.get("data_age_days")})
+    return _finite(out)
+
+
+def lifecycle(db: Database) -> list[dict[str, Any]]:
+    from tradingagents_quant import lifecycle as lc
+
+    if not _has(db, "strategy_reviews"):
+        return []
+    return [s.to_dict() for s in lc.stages(db)]
+
+
+def evaluation(store: SnapshotStore, cfg: QuantConfig, horizon: int = 5) -> dict[str, Any]:
+    from tradingagents_quant.evaluate import evaluate
+
+    result = evaluate(store, cfg, horizon=horizon)
+    result.pop("outcomes")
+    return _finite(result)
+
+
 # -- agents and settings -----------------------------------------------------------------
 
 
@@ -398,7 +431,8 @@ def settings(cfg: QuantConfig, home: Path, environ: dict[str, str] | None = None
             "data_provider": {"prices": "Yahoo Finance via snapshots (taq ingest)",
                               "agents": "the agent framework's vendor router "
                                         "(tradingagents/default_config.py data_vendors)"},
-            "research_frequency": "manual (`taq ingest`, `taq paper run`)",
+            "research_frequency": "by hand or by a scheduler: `taq research run --ingest` "
+                                  "(see docs/FORSCHUNGSSCHLEIFE.md)",
             "label": PAPER_LABEL}
 
 

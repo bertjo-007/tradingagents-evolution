@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
 import sys
-import time
 from collections import Counter
 from typing import Annotated
 
@@ -459,20 +457,6 @@ def experiments_command(limit: int = typer.Option(20, help="How many, newest fir
                    f"{r['symbols'][:30]:<31} {r['verdict'] or r['status']:<18} {nums}")
 
 
-def _agent_graph_config(cfg) -> dict:
-    """The agent framework's configuration from [agents]."""
-    import copy
-
-    from tradingagents.default_config import DEFAULT_CONFIG
-
-    graph_config = copy.deepcopy(DEFAULT_CONFIG)
-    graph_config.update(
-        llm_provider=cfg.agents.llm_provider, quick_think_llm=cfg.agents.quick_model,
-        deep_think_llm=cfg.agents.deep_model, max_debate_rounds=cfg.agents.max_debate_rounds,
-        max_risk_discuss_rounds=cfg.agents.max_risk_discuss_rounds)
-    return graph_config
-
-
 @app.command("agent")
 def agent_command(
     ticker: str = typer.Option(..., help="Instrument (must be in a snapshot for the risk gate)."),
@@ -483,47 +467,27 @@ def agent_command(
     save: bool = typer.Option(True, help="Write the report tree."),
 ) -> None:
     """Run the multi-agent analysis; the deterministic risk gate checks its decision."""
-    from tradingagents_quant.bridge import llm
+    from tradingagents_quant.bridge.runner import MODES, cost_warning, run_agent
 
     try:
         cfg, _, _ = _open()
         mode = cache or cfg.agents.llm_cache
-        if mode not in ("record", "replay", "off"):
+        if mode not in MODES:
             raise ConfigError(f"--cache must be record, replay or off, not {mode!r}")
         if mode != "replay" and not yes:
-            raise ConfigError(
-                f"this run calls {cfg.agents.llm_provider} ({cfg.agents.quick_model} / "
-                f"{cfg.agents.deep_model}) and costs money: up to {cfg.agents.max_tokens_per_run:,} "
-                "tokens. Add --yes to run it, or --cache replay to repeat a recorded run for free.")
-        notes = []
-        if (cfg.agents.llm_provider == "google" and not os.environ.get("GOOGLE_API_KEY")
-                and os.environ.get("GEMINI_API_KEY")):
-            os.environ["GOOGLE_API_KEY"] = os.environ["GEMINI_API_KEY"]  # this process only
-            notes.append("GOOGLE_API_KEY taken from GEMINI_API_KEY for this run (not stored)")
-        db_path = paths.db_path(paths.data_home())
-        run_id = "ag-" + hashlib.sha256(f"{ticker}|{date}|{time.time_ns()}".encode()).hexdigest()[:10]
-        cache_obj, budget = llm.install(db_path, mode=mode, run_id=run_id,
-                                        max_run=cfg.agents.max_tokens_per_run,
-                                        max_day=cfg.agents.max_tokens_per_day)
+            raise ConfigError(f"{cost_warning(cfg)}. Add --yes to run it, or --cache replay to "
+                              "repeat a recorded run for free.")
+        chosen = tuple(a.strip() for a in analysts.split(",") if a.strip())
+        run = run_agent(cfg, ticker, date, mode=mode, analysts=chosen, save=save)
     except QuantError as exc:
         _fail(exc)
         return
-    chosen = tuple(a.strip() for a in analysts.split(",") if a.strip()) or cfg.agents.analysts
-    try:
-        from tradingagents.graph.trading_graph import TradingAgentsGraph
-
-        graph = TradingAgentsGraph(selected_analysts=chosen, config=_agent_graph_config(cfg),
-                                   callbacks=[budget])
-        state, rating = graph.propagate(ticker.upper(), date)
-        report_dir = graph.save_reports(state, ticker.upper()) if save else None
-    except Exception as exc:  # a model, budget or replay stop ends the run, not the program
-        _fail(f"the agent run stopped: {type(exc).__name__}: {exc}")
+    if run.error:
+        _fail(f"the agent run stopped: {run.error}")
         return
-    finally:
-        llm.uninstall()
-    verdict, order = state.get("risk_verdict") or {}, state.get("sim_order") or {}
+    verdict, order = run.verdict, run.sim_order
     typer.echo(f"{PAPER_LABEL} — agent analysis, checked by the deterministic risk gate")
-    typer.echo(f"{ticker.upper()} on {date}: agents' rating {rating}")
+    typer.echo(f"{run.symbol} on {date}: agents' rating {run.rating}")
     colour = typer.colors.GREEN if verdict.get("status") == "approved" else typer.colors.YELLOW
     typer.secho(f"risk gate: {str(verdict.get('status', 'missing')).upper()}", fg=colour, bold=True)
     for reason in verdict.get("reasons", []):
@@ -531,16 +495,16 @@ def agent_command(
     if order:
         typer.echo("simulated order: " + ", ".join(f"{k} {v}" for k, v in order.items()
                                                    if k != "label"))
-    typer.echo(f"model calls: {budget.calls} ({budget.cached_calls} from the cache), "
-               f"{budget.run_tokens:,} tokens charged to the budget")
-    if cache_obj is not None:
-        typer.echo(f"cache ({mode}): {cache_obj.hits} hits, {cache_obj.misses} misses, "
-                   f"{cache_obj.stored} new answers stored")
+    typer.echo(f"model calls: {run.calls} ({run.cached_calls} from the cache), "
+               f"{run.tokens:,} tokens charged to the budget")
+    if run.cache is not None:
+        typer.echo(f"cache ({mode}): {run.cache['hits']} hits, {run.cache['misses']} misses, "
+                   f"{run.cache['stored']} new answers stored")
     if verdict.get("decision_id"):
         typer.echo(f"decision recorded as {verdict['decision_id']}")
-    if report_dir:
-        typer.echo(f"reports: {report_dir}")
-    for note in notes:
+    if run.report_dir:
+        typer.echo(f"reports: {run.report_dir}")
+    for note in run.notes:
         typer.echo(f"note: {note}")
 
 
@@ -576,14 +540,27 @@ def paper_open(
     signal_prices: str = typer.Option("total_return"),
     cash: float = typer.Option(0.0, help="Simulated starting cash (default: backtest.initial_cash)."),
     start: str = typer.Option("", help="First decision day (default: the latest trading day)."),
+    exploratory: bool = typer.Option(
+        False, "--exploratory", help="Open it although the version is not validated. The "
+                                     "account is exploratory and promotes nothing."),
 ) -> None:
-    """Open a paper account for one strategy version."""
+    """Open a paper account for one strategy version.
+
+    A validated version goes to paper trading with `taq lifecycle promote`; an
+    account on a version that is not validated needs --exploratory."""
+    from tradingagents_quant import lifecycle
     from tradingagents_quant.paper.account import open_account
 
     try:
-        cfg, _, store = _open()
+        cfg, db, store = _open()
         spec = _paper_spec(strategy, symbol, param, sizing, fraction, stop, take, max_hold,
                            signal_prices, cfg.universe.benchmark)
+        validated = lifecycle.is_validated(db, spec.version_hash())
+        if not validated and not exploratory:
+            raise lifecycle.LifecycleError(
+                f"strategy version {spec.version_hash()} is not validated: no walk-forward "
+                "experiment chose and validated it. Promote a validated one with `taq lifecycle "
+                "promote`, or add --exploratory to trade this one on paper without promotion")
         acc = open_account(store, name=name, spec=spec, config=cfg, initial_cash=cash or None,
                            start=start or None)
     except (QuantError, ValueError) as exc:
@@ -593,6 +570,9 @@ def paper_open(
     typer.echo(f"opened {acc.name} ({acc.account_id}): {spec.name} on {','.join(acc.symbols)}, "
                f"simulated cash {acc.initial_cash:,.0f}, first decision at the close of "
                f"{acc.start_date}, strategy version {spec.version_hash()}")
+    if not validated:
+        typer.secho("exploratory: this version is not validated; the account promotes nothing",
+                    fg=typer.colors.YELLOW)
     typer.echo("next: `taq ingest` for fresh data, then `taq paper run`")
 
 
@@ -783,6 +763,227 @@ def regime_command(
         typer.echo(f"{year:<6}" + "".join(f"{shares.get(t, 0):>12.0%}" for t in regime.TRENDS[:-1]))
 
 
+# -- research loop, lifecycle, review, evaluation (M9) ------------------------------------
+
+research_app = typer.Typer(no_args_is_help=True,
+                           help="The research loop: screen, paper accounts, agents on demand.")
+app.add_typer(research_app, name="research")
+
+
+@research_app.command("run")
+def research_run(
+    ingest: bool = typer.Option(False, "--ingest", help="Fetch fresh data first (taq ingest)."),
+    agents: int = typer.Option(0, help="Agent analyses of the top candidates (costs money)."),
+    cache: str = typer.Option("", help="record | replay | off for the agents."),
+    yes: bool = typer.Option(False, "--yes", help="Confirm the agent analyses' cost."),
+) -> None:
+    """One pass of the research loop. Without --agents it costs nothing."""
+    from tradingagents_quant.loop import run_research
+
+    if ingest:
+        ingest_command(symbols="", start="", end="")
+    try:
+        cfg, _, store = _open()
+        run = run_research(store, cfg, agents=agents, confirm=yes, agent_mode=cache or None)
+    except QuantError as exc:
+        _fail(exc)
+        return
+    s = run.summary
+    typer.echo(f"{PAPER_LABEL}")
+    typer.echo(f"research pass {run.run_id}: {run.status}, snapshot {run.snapshot_id}")
+    cands = s.get("candidates", [])
+    typer.echo(f"  screen     : {len(s.get('screen', []))} instruments, {len(cands)} in an up "
+               f"regime{': ' + ', '.join(cands[:8]) if cands else ''}")
+    for p in s.get("paper", []):
+        typer.echo(f"  paper      : {p['name']} {p['status']}, {p['days']} new day(s), "
+                   f"{p['fills']} fill(s), {p['risk_refusals']} refused")
+        for finding in p["review"][:3]:
+            typer.echo(f"               review: {finding}")
+    stages = Counter(x["stage"] for x in s.get("lifecycle", []))
+    typer.echo("  lifecycle  : " + (", ".join(f"{k} {v}" for k, v in sorted(stages.items()))
+                                    or "no strategy version yet"))
+    for a in s.get("agents", []):
+        typer.echo(f"  agents     : {a['symbol']} rating {a['rating']}, gate {a['gate']}, "
+                   f"{a['tokens']:,} tokens" + (f" ({a['error']})" if a["error"] else ""))
+    for note in s.get("notes", []):
+        typer.echo(f"  note: {note}")
+    for err in s.get("errors", []):
+        typer.secho(f"  error: {err}", fg=typer.colors.YELLOW)
+
+
+@research_app.command("list")
+def research_list(limit: int = typer.Option(20, help="How many, newest first.")) -> None:
+    """Earlier passes of the research loop."""
+    from tradingagents_quant.loop import runs
+
+    try:
+        _, db, _ = _open()
+    except QuantError as exc:
+        _fail(exc)
+        return
+    rows = runs(db, limit)
+    if not rows:
+        typer.echo("no research pass yet; `taq research run`")
+    for r in rows:
+        s = r["summary"]
+        typer.echo(f"{r['started_at'][:19]}  {r['run_id']}  {r['status']:<8}  "
+                   f"{len(s.get('candidates', []))} candidates, {len(s.get('paper', []))} paper, "
+                   f"{len(s.get('agents', []))} agent analyses")
+
+
+lifecycle_app = typer.Typer(help="Where each strategy version stands, derived from evidence.",
+                            invoke_without_command=True)
+app.add_typer(lifecycle_app, name="lifecycle")
+
+
+@lifecycle_app.callback()
+def lifecycle_list(ctx: typer.Context) -> None:
+    """Every strategy version with its stage and the reason for it."""
+    if ctx.invoked_subcommand is not None:
+        return
+    from tradingagents_quant import lifecycle
+
+    try:
+        _, db, _ = _open()
+        stages = lifecycle.stages(db)
+    except QuantError as exc:
+        _fail(exc)
+        return
+    if not stages:
+        typer.echo("no strategy version yet; `taq backtest` or `taq walkforward`")
+    for x in stages:
+        typer.echo(f"{x.stage:<13} {x.version}  {x.name}")
+        for reason in x.reasons:
+            typer.echo(f"{'':<14}{reason}")
+
+
+@lifecycle_app.command("promote")
+def lifecycle_promote(
+    experiment: str = typer.Option(..., help="A validated walk-forward experiment."),
+    name: str = typer.Option(..., help="A name for the paper account."),
+    cash: float = typer.Option(0.0, help="Simulated starting cash (default: backtest.initial_cash)."),
+    start: str = typer.Option("", help="First decision day (default: the latest trading day)."),
+) -> None:
+    """Validation -> paper: open a paper account on the version the experiment chose."""
+    from tradingagents_quant import lifecycle
+
+    try:
+        cfg, _, store = _open()
+        acc = lifecycle.promote(store, experiment, name=name, config=cfg,
+                                initial_cash=cash or None, start=start or None)
+    except QuantError as exc:
+        _fail(exc)
+        return
+    typer.echo(PAPER_LABEL)
+    typer.echo(f"promoted: {acc.name} ({acc.account_id}) trades the version {experiment} "
+               f"validated, from the close of {acc.start_date}; `taq paper run` advances it")
+
+
+def _review_action(action: str, version: str, reason: str) -> None:
+    from tradingagents_quant import lifecycle
+
+    try:
+        _, db, _ = _open()
+        lifecycle.record_review(db, version, action, reason)
+        stage = lifecycle.stage_of(db, version)
+    except QuantError as exc:
+        _fail(exc)
+        return
+    typer.echo(f"{version}: {action}, now {stage.stage}")
+
+
+@lifecycle_app.command("suspend")
+def lifecycle_suspend(version: str = typer.Option(..., help="Strategy version hash."),
+                      reason: str = typer.Option(..., help="Why.")) -> None:
+    """Suspend a strategy version (recorded with the reason, append-only)."""
+    _review_action("suspend", version, reason)
+
+
+@lifecycle_app.command("reinstate")
+def lifecycle_reinstate(version: str = typer.Option(..., help="Strategy version hash."),
+                        reason: str = typer.Option(..., help="Why.")) -> None:
+    """Lift a suspension made by hand."""
+    _review_action("reinstate", version, reason)
+
+
+@app.command("review")
+def review_command(
+    run: str = typer.Option("", help="A backtest run id."),
+    account: str = typer.Option("", help="A paper account name."),
+) -> None:
+    """Trade review: where a backtest or paper account made and lost its money."""
+    from tradingagents_quant.paper.account import get_account
+    from tradingagents_quant.review import backtest_trades, paper_trades, review
+
+    if bool(run) == bool(account):
+        _fail(ConfigError("name either --run or --account"))
+        return
+    try:
+        _, db, _ = _open()
+        if run:
+            try:
+                trades, costs = backtest_trades(db, run)
+            except KeyError:
+                raise QuantError(f"no backtest run {run}") from None
+        else:
+            trades, costs = paper_trades(db, get_account(db, account).account_id)
+    except QuantError as exc:
+        _fail(exc)
+        return
+    r = review(trades, costs=costs)
+    typer.echo(f"{PAPER_LABEL}")
+    typer.echo(f"trade review of {run or account}: {r['trades']} closed, {r['open']} open")
+    if r["trades"]:
+        typer.echo(f"  win rate {r['win_rate']:.0%}, result {r['pnl']:,.0f} (gross profit "
+                   f"{r['gross_profit']:,.0f}, gross loss {r['gross_loss']:,.0f}), longest "
+                   f"losing streak {r['longest_losing_streak']}")
+        for title, key in (("exit", "by_exit"), ("entry regime", "by_regime"),
+                           ("holding", "by_holding")):
+            for k, g in r.get(key, {}).items():
+                typer.echo(f"  {title:<13}{k:<26}{g['trades']:>4} trades  win "
+                           f"{g['win_rate']:>4.0%}  result {g['pnl']:>12,.0f}")
+    for finding in r["findings"]:
+        typer.echo(f"  finding: {finding}")
+
+
+@app.command("evaluate")
+def evaluate_command(
+    horizon: int = typer.Option(5, help="Trading days after the decision."),
+) -> None:
+    """Calibration of the agents' rating against what followed (forward decisions)."""
+    from tradingagents_quant.evaluate import evaluate
+
+    try:
+        cfg, _, store = _open()
+        result = evaluate(store, cfg, horizon=horizon)
+    except QuantError as exc:
+        _fail(exc)
+        return
+    f = result["forward"]
+    typer.echo(f"agent evaluation, {horizon}-day alpha against {result['benchmark']}")
+    typer.echo(f"  forward decisions: {f['decisions']} ({f['settled']} settled, {f['pending']} "
+               f"pending, {f['no_data']} without data)")
+    ic = f.get("rank_ic")
+    if ic and ic["ic"] is not None:
+        typer.echo(f"  rank IC {ic['ic']:+.3f} (95 % {ic['low']:+.3f} .. {ic['high']:+.3f}, "
+                   f"n {ic['n']})")
+    if "brier" in f:
+        b = f["brier"]
+        typer.echo(f"  Brier {b['score']:.4f} vs {b['reference']:.2f} for always 0.5 "
+                   f"(skill {b['skill']:+.3f})")
+    if "hit_rate" in f:
+        h = f["hit_rate"]
+        typer.echo(f"  directional calls {h['hits']}/{h['calls']} right ({h['rate']:.0%}, 95 % "
+                   f"{h['low']:.0%} .. {h['high']:.0%})")
+    if "veto_ab" in f and f["veto_ab"]["mean"] is not None:
+        v = f["veto_ab"]
+        typer.echo(f"  veto vs signal alone: {v['acted']} vetoes in {v['n']} decisions, mean "
+                   f"difference {v['mean']:+.4f}"
+                   + (f", t {v['t']:+.2f}" if v["t"] is not None else ""))
+    for note in result["notes"]:
+        typer.echo(f"  note: {note}")
+
+
 def _loopback(host: str) -> bool:
     import ipaddress
 
@@ -802,7 +1003,7 @@ def dashboard_command(
         False, "--allow-remote", help="Listen on an address other than loopback. The dashboard "
                                       "has no login: anyone who reaches it sees everything."),
 ) -> None:
-    """Serve the read-only research dashboard (needs the [dashboard] extra)."""
+    """Serve the read-only research dashboard (needs the dashboard extra)."""
     if not _loopback(host) and not allow_remote:
         _fail(ConfigError(f"{host} is not a loopback address and the dashboard has no login; "
                           "pass --allow-remote to listen there anyway"))

@@ -95,9 +95,9 @@ def seed(folder: Path) -> dict:
         "--min-trades", "0")
     run("paper", "open", "--name", "trend", "--strategy", "trend_following", "--symbol",
         "SPY,TLT", "--param", "window=30", "--fraction", "0.3", "--stop", "percent:0.08",
-        "--start", days[2000], "--cash", "50000")
+        "--start", days[2000], "--cash", "50000", "--exploratory")
     run("paper", "open", "--name", "no-stop", "--strategy", "trend_following", "--param",
-        "window=30", "--start", days[2000])
+        "window=30", "--start", days[2000], "--exploratory")
     run("paper", "run")
     last = float(spy["close"].iloc[-1])
     approved = evaluate(_state("SPY", days[-1], entry=last, stop=last * 0.92), environ=env)
@@ -107,6 +107,7 @@ def seed(folder: Path) -> dict:
     ids = {"approved": record(_state("SPY", days[-1], entry=last, stop=last * 0.92), approved,
                               environ=env),
            "blocked": record(blocked_state, blocked, environ=env)}
+    run("research", "run")
     return {"env": env, "days": days, "last": last, "decisions": ids}
 
 
@@ -146,10 +147,11 @@ def test_without_a_database_every_view_is_empty_and_says_so(empty):
     s = get(empty, "/api/status")
     assert s["database"] is False and s["snapshot"] is None and s["market"] is None
     assert s["counts"] == {} and s["paper"] == []
-    assert s["research_tasks"] == [] and "no scheduled research loop" in s["research_tasks_note"]
+    assert s["research_runs"] == []
     assert s["modes"]["live_trading_mode"] is False
     assert s["modes"]["live_order_execution"] == "disabled"
-    for path in ("/api/strategies", "/api/backtests", "/api/experiments", "/api/paper"):
+    for path in ("/api/strategies", "/api/backtests", "/api/experiments", "/api/paper",
+                 "/api/research", "/api/lifecycle"):
         assert get(empty, path) == []
     assert get(empty, "/api/snapshot") == {}
     risk = get(empty, "/api/risk")
@@ -157,6 +159,7 @@ def test_without_a_database_every_view_is_empty_and_says_so(empty):
     agents = get(empty, "/api/agents")
     assert agents["decisions"] == [] and agents["usage"] == [] and agents["cache_entries"] == 0
     assert all(h["latest"] is None for h in get(empty, "/api/hypotheses"))
+    assert get(empty, "/api/evaluation") == {}
     for path in ("/api/market/SPY", "/api/series/SPY", "/api/backtests/bt-x",
                  "/api/experiments/wf-x", "/api/paper/x", "/api/agents/ad-x"):
         get(empty, path, status=404)
@@ -192,7 +195,9 @@ def test_status_counts_what_the_database_holds(seeded):
     s = get(seeded["client"], "/api/status")
     assert s["database"] is True and s["schema_current"] is True
     assert s["counts"] == {"backtests": 1, "experiments": 1, "validated": s["counts"]["validated"],
-                           "paper_accounts": 2, "agent_decisions": 2}
+                           "paper_accounts": 2, "agent_decisions": 2, "research_runs": 1}
+    (latest_run,) = s["research_runs"]
+    assert latest_run["status"] == "complete" and len(latest_run["paper"]) == 2
     assert s["snapshot"]["bars"] == 2 * 2300
     assert {x["symbol"] for x in s["snapshot"]["series"]} == {"SPY", "TLT"}
     m = s["market"]
@@ -299,6 +304,25 @@ def test_agent_decisions_carry_what_the_agents_wrote_verbatim(seeded):
     assert {c["name"] for c in d["verdict"]["checks"]}
 
 
+def test_the_research_pass_shows_its_screen_and_the_lifecycle(seeded):
+    client = seeded["client"]
+    (r,) = get(client, "/api/research")
+    assert {x["symbol"] for x in r["screen"]} == {"SPY", "TLT"}
+    assert set(r["candidates"]) <= {"SPY", "TLT"} and r["agents"] == []
+    assert {p["name"] for p in r["paper"]} == {"trend", "no-stop"}
+    stages = get(client, "/api/lifecycle")
+    assert stages and {x["stage"] for x in stages} <= {"research", "backtesting"}
+    exploratory = [x for x in stages if any("exploratory" in why for why in x["reasons"])]
+    assert exploratory  # the two paper accounts trade versions nobody validated
+
+
+def test_the_evaluation_keeps_historical_decisions_out_of_the_headline(seeded):
+    ev = get(seeded["client"], "/api/evaluation")
+    # Both decisions are about 2018 and were made today: historical, not forward.
+    assert ev["forward"]["decisions"] == 0 and ev["historical"]["decisions"] == 2
+    assert "outcomes" not in ev and any("historical" in x for x in ev["notes"])
+
+
 # -- the boundaries ------------------------------------------------------------------
 
 
@@ -323,7 +347,8 @@ def test_reading_changes_nothing_in_the_database(seeded):
     client = seeded["client"]
     for path in ("/api/status", "/api/snapshot", "/api/strategies", "/api/backtests",
                  "/api/experiments", "/api/paper", "/api/paper/trend", "/api/risk",
-                 "/api/agents", "/api/settings", "/api/hypotheses", "/api/series/SPY"):
+                 "/api/agents", "/api/settings", "/api/hypotheses", "/api/series/SPY",
+                 "/api/research", "/api/lifecycle", "/api/evaluation"):
         get(client, path)
     assert hashlib.sha256(seeded["db_file"].read_bytes()).hexdigest() == before
     assert client.get("/api/status").headers["cache-control"] == "no-store"

@@ -107,9 +107,9 @@ tradingagents_quant/
               runner · persist · walkforward · optimize · deflate
   risk/       engine.py                               M6  Grenzen in config.RiskSettings
   paper/      ledger · account · runner                   Hauptbuch mit Hash-Kette
-  bridge/     gate.py · consistency.py                M7  einzige Brücke zur Agentenschicht
-  loop/       research_loop.py · review.py            M9
-  eval/       calibration.py · agents.py
+  bridge/     gate.py · decisions.py · llm.py · runner.py   M7  einzige Brücke zur Agentenschicht
+  loop.py  lifecycle.py  review.py  evaluate.py       M9  Forschungsschleife, Lebenszyklus,
+                                                          Trade-Review, Agenten-Evaluation
   api/        app.py · queries.py · static/           M8  nur mit Extra [dashboard], nur lesend
 tests/quant/                                          erbt tests/conftest.py
 ```
@@ -196,7 +196,7 @@ nur mit dem Extra `[dashboard]`.
 | M6 | Risiko-Engine, Paper-Trading als dieselbe Engine (Stepper) mit Hash-Ketten-Hauptbuch — siehe [RISIKO.md](RISIKO.md), [PAPER_TRADING.md](PAPER_TRADING.md) | erledigt |
 | M7 | Risiko-Tor im Agentengraphen, LLM-Replay-Cache, Token-Budget — siehe [AGENTEN.md](AGENTEN.md) | erledigt |
 | M8 | Lesende API und Dashboard, `taq dashboard` — siehe [DASHBOARD.md](DASHBOARD.md) | erledigt |
-| M9 | Research-Loop, Evaluation und Kalibrierung, Doku, Windows-CI | offen |
+| M9 | Forschungsschleife, Strategie-Lebenszyklus, Trade-Review, Agenten-Evaluation, Doku ([INSTALLATION.md](INSTALLATION.md), [KONFIGURATION.md](KONFIGURATION.md), [FEHLERBEHEBUNG.md](FEHLERBEHEBUNG.md)), Windows-CI — siehe [FORSCHUNGSSCHLEIFE.md](FORSCHUNGSSCHLEIFE.md) | erledigt |
 
 ## 5. Wie ein Vorteil nachgewiesen wird
 

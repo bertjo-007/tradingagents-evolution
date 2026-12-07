@@ -109,3 +109,22 @@ class FakeProvider:
         if isinstance(item, Exception):
             raise item
         return RawFetch(symbol, item, "USD")
+
+
+def trending_closes(n: int, seed: int = 3) -> list[float]:
+    """Closes of a market with long, persistent trends: rises of 150-250 bars,
+    falls of 40-70. Trend following has a real edge here (it validates out of
+    sample), which tests of what follows a validation need."""
+    import numpy as np
+
+    rng = np.random.RandomState(seed)
+    r = np.empty(n)
+    t = 0
+    while t < n:
+        up = rng.randint(150, 250)
+        r[t:t + up] = 0.0012 + 0.008 * rng.standard_normal(len(r[t:t + up]))
+        t += up
+        down = rng.randint(40, 70)
+        r[t:t + down] = -0.006 + 0.015 * rng.standard_normal(len(r[t:t + down]))
+        t += down
+    return list(100 * np.exp(np.cumsum(r)))

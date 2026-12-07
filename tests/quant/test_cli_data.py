@@ -168,7 +168,8 @@ def test_walkforward_records_an_experiment_and_refuses_silent_reuse(run, tmp_pat
 def test_paper_trading_from_the_command_line(run):
     days = _long_spy(run, n=600)
     opened = run("paper", "open", "--name", "demo", "--strategy", "trend_following",
-                 "--param", "window=30", "--start", days[300], "--cash", "50000")
+                 "--param", "window=30", "--start", days[300], "--cash", "50000",
+                 "--exploratory")
     assert opened.exit_code == 0, opened.output
     assert "PAPER TRADE — NOT REAL MONEY" in opened.output and "50,000" in opened.output
     first = run("paper", "run")
@@ -181,7 +182,7 @@ def test_paper_trading_from_the_command_line(run):
     assert run("paper", "verify").output.strip() == "demo: ledger intact"
     assert "demo" in run("paper", "list").output
     assert "no new day" in run("paper", "run").output
-    assert run("paper", "open", "--name", "demo").exit_code == 2  # the name is taken
+    assert run("paper", "open", "--name", "demo", "--exploratory").exit_code == 2  # name taken
     assert run("paper", "resume", "--name", "demo", "--reason", "x").exit_code == 2  # not suspended
 
 

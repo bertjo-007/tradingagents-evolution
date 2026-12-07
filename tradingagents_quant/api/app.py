@@ -131,6 +131,18 @@ def create_app(environ: Mapping[str, str] | None = None) -> FastAPI:
         return found(with_db(lambda db, store: q.agent_decision(db, decision_id)),
                      f"agent decision {decision_id}")
 
+    @app.get("/api/research")
+    def research() -> Any:
+        return with_db(lambda db, store: q.research_runs(db)) or []
+
+    @app.get("/api/lifecycle")
+    def lifecycle() -> Any:
+        return with_db(lambda db, store: q.lifecycle(db)) or []
+
+    @app.get("/api/evaluation")
+    def evaluation() -> Any:
+        return with_db(lambda db, store: q.evaluation(store, cfg)) or {}
+
     @app.get("/api/settings")
     def settings() -> Any:
         return q.settings(cfg, home, dict(environ) if environ is not None else None)

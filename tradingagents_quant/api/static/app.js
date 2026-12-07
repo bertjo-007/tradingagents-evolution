@@ -29,7 +29,10 @@ const short = (s, k = 12) => esc(String(s ?? "").slice(0, k));
 
 const VERDICT = { validated: ["validiert", "good"], failed_validation: ["nicht bestanden", "bad"],
   inconclusive: ["unentschieden", "warn"] };
+const STAGE = { research: ["Research", ""], backtesting: ["Backtesting", ""], validation: ["validiert", "good"],
+  paper: ["Paper", "good"], under_review: ["in Prüfung", "warn"], suspended: ["suspendiert", "bad"] };
 const STATUS = { active: ["aktiv", "good"], suspended: ["suspendiert", "warn"], halted: ["angehalten", "bad"],
+  stopped: ["unterbrochen", "warn"],
   approved: ["freigegeben", "good"], blocked: ["blockiert", "bad"], ok: ["ok", "good"],
   warning: ["Warnungen", "warn"], error: ["Fehler", "bad"], complete: ["abgeschlossen", ""],
   failed: ["fehlgeschlagen", "bad"], partial: ["teilweise", "warn"] };
@@ -251,7 +254,7 @@ async function overview() {
     { h: "Drawdown", r: true, v: (a) => loss(a.drawdown) },
     { h: "Stand", v: (a) => esc(a.as_of || "noch nicht gelaufen") },
   ], s.paper || [], { empty: "Noch kein Paper-Konto. Keine Strategie hat die Validierung bestanden; ein Konto eröffnet", cmd: "taq paper open --name ...", href: (a) => `#/paper/${encodeURIComponent(a.name)}` });
-  html += `<h2>Laufende Research-Aufgaben</h2>` + empty("Keine. Ein geplanter Research-Lauf ist noch nicht eingerichtet; Läufe werden von Hand gestartet.");
+  html += `<h2>Research-Läufe</h2>` + runsTable(s.research_runs || []);
   view.innerHTML = html;
   if (m) {
     const ser = await api(`series/${encodeURIComponent(m.symbol)}`);
@@ -261,8 +264,19 @@ async function overview() {
   return null;
 }
 
+function runsTable(runs) {
+  return table([
+    { h: "Start (UTC)", v: (r) => `<span class="num">${esc(r.started_at.slice(0, 16).replace("T", " "))}</span>` },
+    { h: "Status", v: (r) => tag(r.status) },
+    { h: "Kandidaten", v: (r) => esc(r.candidates.slice(0, 6).join(", ") || "keine") },
+    { h: "Paper-Konten", r: true, v: (r) => n(r.paper.length, "int") },
+    { h: "Agentenanalysen", r: true, v: (r) => n(r.agents.length, "int") },
+    { h: "Hinweis", v: (r) => esc([...r.errors, ...r.notes][0] || "") },
+  ], runs, { empty: "Noch kein Research-Lauf. Einer kostet ohne --agents nichts:", cmd: "taq research run" });
+}
+
 async function research() {
-  const [hyps, agents, snap] = await Promise.all([api("hypotheses"), api("agents"), api("snapshot")]);
+  const [hyps, agents, snap, runs] = await Promise.all([api("hypotheses"), api("agents"), api("snapshot"), api("research")]);
   let html = header("Research", "Präregistrierte Hypothesen, Marktregime je Instrument und die Analysen der Agenten mit dem Urteil des Risk Gate.");
   html += `<h2>Präregistrierte Hypothesen</h2>` + table([
     { h: "ID", v: (h) => `<span class="num nowrap">${esc(h.id)}</span>` },
@@ -275,6 +289,15 @@ async function research() {
   html += symbols.length ? `<div class="panel"><label class="muted" for="sym">Instrument </label>
       <select id="sym">${symbols.map((x) => `<option${x === "SPY" ? " selected" : ""}>${esc(x)}</option>`).join("")}</select>
       <div id="regime" style="margin-top:12px"></div></div>` : empty("Kein Snapshot.", "taq ingest");
+  const last = (runs || [])[0];
+  html += `<h2>Letzter Screen${last ? ` <span class="muted">(${esc(last.started_at.slice(0, 10))})</span>` : ""}</h2>`;
+  html += last ? `<p class="muted" style="margin:0 0 10px;font-size:13px">Kandidaten sind Instrumente im Aufwärtsregime, nach 12-1-Monats-Momentum geordnet. Die Ordnung entscheidet, wo Analyse ausgegeben wird; sie ist kein Handelssignal und nicht validiert.</p>` + table([
+      { h: "Instrument", v: (r) => esc(r.symbol) }, { h: "Stand", v: (r) => `<span class="num nowrap">${esc(r.as_of)}</span>` },
+      { h: "Trend", v: (r) => esc(TREND[r.trend] || r.trend) }, { h: "Volatilität", v: (r) => esc(VOL[r.volatility] || r.volatility) },
+      { h: "Momentum 12-1", r: true, v: (r) => signed(r.momentum_12_1) },
+      { h: "Long-Regeln", v: (r) => `<span class="num">${esc(r.long_rules.join(", ") || "keine")}</span>` },
+      { h: "Kandidat", r: true, v: (r) => { const i = last.candidates.indexOf(r.symbol); return i < 0 ? "" : n(i + 1, "int"); } },
+    ], last.screen) : empty("Noch kein Research-Lauf.", "taq research run");
   html += `<h2>Analysen der Agenten</h2>` + decisionsTable(agents.decisions);
   view.innerHTML = html;
   const sel = document.getElementById("sym");
@@ -332,8 +355,13 @@ async function decision(id) {
 }
 
 async function strategies() {
-  const [rules, versions] = await Promise.all([api("rules"), api("strategies")]);
+  const [rules, versions, stages] = await Promise.all([api("rules"), api("strategies"), api("lifecycle")]);
   let html = header("Strategien", "Jede Strategie ist eine deterministische Regel und eine eingefrorene Spezifikation. Jede Änderung ergibt eine neue Version.", false);
+  html += `<h2>Lebenszyklus</h2><p class="muted" style="margin:0 0 10px;font-size:13px">Abgeleitet aus Backtests, Walk-Forward-Urteilen, Paper-Konten und Suspendierungen. Ohne Validierung kommt keine Version ins Paper-Trading.</p>` + table([
+    { h: "Stufe", v: (x) => tag(x.stage, STAGE) }, { h: "Name", v: (x) => esc(x.name) },
+    { h: "Version", v: (x) => `<span class="num">${short(x.version, 16)}</span>` },
+    { h: "Begründung", v: (x) => esc(x.reasons.join("; ")) },
+  ], stages || [], { empty: "Noch keine Strategie-Version.", cmd: "taq backtest" });
   html += `<h2>Regeln</h2>` + table([
     { h: "Regel", v: (r) => `<span class="num">${esc(r.rule)}</span>` }, { h: "Familie", v: (r) => esc(r.family) },
     { h: "Einstieg", v: (r) => esc(r.entry) }, { h: "Ausstieg", v: (r) => esc(r.exit) },
@@ -536,9 +564,26 @@ async function agents() {
     <div><h2>Verbrauch je Tag</h2>` + table([{ h: "Tag", v: (u) => `<span class="num">${esc(u.day)}</span>` },
       { h: "Aufrufe", r: true, v: (u) => n(u.calls, "int") }, { h: "aus Aufzeichnung", r: true, v: (u) => n(u.cached, "int") },
       { h: "Tokens", r: true, v: (u) => n(u.tokens, "int") }], a.usage, { empty: "Noch kein Modellaufruf." }) + `</div></div>`;
+  const ev = await api("evaluation");
+  html += `<h2>Kalibrierung</h2>` + calibrationPanel(ev);
   html += `<h2>Entscheide</h2>` + decisionsTable(a.decisions);
   view.innerHTML = html;
   return null;
+}
+
+function calibrationPanel(ev) {
+  if (!ev || !ev.forward) return empty("Keine Forschungsdatenbank.", "taq ingest");
+  const f = ev.forward;
+  const ic = f.rank_ic || {}, b = f.brier, h = f.hit_rate, v = f.veto_ab;
+  const rows = [
+    ["Entscheide (vorwärts)", `${n(f.decisions, "int")} <span class="muted">davon ${fmt.int(f.settled)} abgerechnet, ${fmt.int(f.pending)} offen</span>`],
+    ["Rank-IC", isNum(ic.ic) ? `${n(ic.ic)} <span class="muted">95 % ${fmt.num(ic.low)} bis ${fmt.num(ic.high)}</span>` : `<span class="muted">${esc(ic.note || "zu wenige Entscheide")}</span>`],
+    ["Brier", b ? `${n(b.score, "any")} <span class="muted">gegen 0.25, Skill ${fmt.num(b.skill)}</span>` : "n/a"],
+    ["Trefferquote", h ? `${n(h.rate, "share")} <span class="muted">${fmt.int(h.hits)} von ${fmt.int(h.calls)}, 95 % ${fmt.share(h.low)} bis ${fmt.share(h.high)}</span>` : "n/a"],
+    ["Veto gegen Signal allein", v && isNum(v.mean) ? `${signed(v.mean)} <span class="muted">${fmt.int(v.acted)} Vetos in ${fmt.int(v.n)} Entscheiden${isNum(v.t) ? `, t ${fmt.num(v.t)}` : ""}</span>` : "n/a"],
+  ];
+  return `<div class="panel">${kv(rows)}<p class="muted" style="font-size:12px;margin:10px 0 0">${esc(ev.horizon)}-Tage-Alpha gegen ${esc(ev.benchmark)}. Gezählt werden nur Entscheide, die höchstens drei Tage nach ihrem Datum gefällt wurden; spätere kennen den Ausgang womöglich aus dem Training des Modells.</p>
+    ${(ev.notes || []).map((x) => `<p class="muted" style="font-size:12px;margin:6px 0 0">${esc(x)}</p>`).join("")}</div>`;
 }
 
 async function settings() {
