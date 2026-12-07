@@ -28,7 +28,7 @@ dependencies = [
     "requests>=2.32.4",
     "rich>=14.0.0",
     "typer>=0.21.0",
-    "stockstats>=0.6.5",
+    "stockstats>=0.6.14",  # Bollinger with ddof=0, like tradingagents_quant
     "typing-extensions>=4.14.0",
     "yfinance>=1.7.0",
 ]

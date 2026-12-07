@@ -96,7 +96,9 @@ def bollinger(close: pd.Series, n: int = 20, k: float = 2.0) -> pd.DataFrame:
     if n < 2:
         raise ValueError("Bollinger bands need a window of at least 2")
     mid = close.rolling(n, min_periods=n).mean()
-    std = close.rolling(n, min_periods=n).std(ddof=1)
+    # Population standard deviation, as Bollinger defined the bands and as
+    # stockstats computes them from 0.6.14 on (the agents see stockstats').
+    std = close.rolling(n, min_periods=n).std(ddof=0)
     upper, lower = mid + k * std, mid - k * std
     width = upper - lower
     with np.errstate(divide="ignore", invalid="ignore"):

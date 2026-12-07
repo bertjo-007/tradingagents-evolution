@@ -31,7 +31,7 @@ auf 10⁻¹² relativ ab dem Ende der Aufwärmphase:
 | EMA | `ema` | `ewm(span=n, adjust=True)` |
 | RSI | `rsi` | Wilder-Glättung `ewm(alpha=1/n, adjust=True)` der Gewinne/Verluste; 50 ohne Bewegung |
 | MACD | `macd` | EMA 12 − EMA 26, Signal = EMA 9 der Linie, Histogramm |
-| Bollinger | `boll` | SMA 20 ± 2 · Standardabweichung (ddof = 1), dazu %B und Bandbreite |
+| Bollinger | `boll` | SMA 20 ± 2 · Standardabweichung der Grundgesamtheit (ddof = 0, wie Bollinger und stockstats ab 0.6.14), dazu %B und Bandbreite |
 | ATR | `atr` | Wilder-Glättung des True Range; erster Bar = eigener Range |
 | VWMA | `vwma` | volumengewichteter Schnitt des typischen Preises (H+L+C)/3 |
 
